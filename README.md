@@ -14,6 +14,15 @@ modern beets versions:
 * Fixed a crash (`ValueError: too many values to unpack`) on beets ≥ 2.14, where `get_most_common_tags` returns a
   single value instead of a tuple. Older beets versions are still supported.
 
+It also fixes several bugs, most of them first found in
+[libussa/beets-originquery-ng](https://github.com/libussa/beets-originquery-ng):
+
+* Tagged values are kept when the origin file has no value for a field. Before, they were cleared.
+* A malformed origin file is reported and skipped instead of aborting the import.
+* JSON `null` values are ignored instead of being read as the string `None`.
+* The origin file is found for single-file tasks and for paths that aren't valid UTF-8.
+* A missing `musicbrainz.extra_tags` setting logs a warning instead of disabling the plugin.
+
 Motivation
 ----------
 

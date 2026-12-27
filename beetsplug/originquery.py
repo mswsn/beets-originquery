@@ -58,12 +58,12 @@ class OriginQuery(BeetsPlugin):
             self.error('Plugin disabled.')
 
         try:
-            self.extra_tags = config['musicbrainz']['extra_tags'].get()
-        except confuse.NotFoundError:
-            return fail('This version of beets does not support extra query tags.')
+            self.extra_tags = config['musicbrainz']['extra_tags'].as_str_seq()
+        except confuse.ConfigError:
+            self.extra_tags = []
 
-        if not len(self.extra_tags):
-            return fail('Config error: musicbrainz.extra_tags not set.')
+        if not self.extra_tags:
+            self.warn('musicbrainz.extra_tags not set; origin data will only be displayed, not used in queries.')
 
         config_patterns = None
         try:
@@ -116,6 +116,7 @@ class OriginQuery(BeetsPlugin):
 
         self.register_listener('import_task_start', self.import_task_start)
         self.register_listener('before_choose_candidate', self.before_choose_candidate)
+        self.register_listener('import_task_choice', self.import_task_choice)
         self.tasks = {}
 
         try:
@@ -167,6 +168,9 @@ class OriginQuery(BeetsPlugin):
         if task_info.get('missing_origin', False):
             self.warn('No origin file found at {0}'.format(origin_path))
             return
+        elif task_info.get('parse_error'):
+            self.warn('Ignoring origin file {0}: {1}'.format(origin_path, task_info['parse_error']))
+            return
         else:
             self.info('Using origin file {0}'.format(origin_path))
 
@@ -176,6 +180,10 @@ class OriginQuery(BeetsPlugin):
 
         if conflict:
             self.warn("Origin data conflicts with tagged data.")
+
+
+    def import_task_choice(self, task, session):
+        self.tasks.pop(task, None)
 
 
     def match_text(self, origin_path):
@@ -197,7 +205,7 @@ class OriginQuery(BeetsPlugin):
 
         for key, pattern in self.tag_patterns.items():
             match = pattern.find(data)
-            if not len(match):
+            if not len(match) or match[0].value in (None, ''):
                 continue
 
             yield key, str(match[0].value)
@@ -209,16 +217,29 @@ class OriginQuery(BeetsPlugin):
 
         for key, pattern in self.tag_patterns.items():
             match = pattern.find(data)
-            if not len(match) or not match[0].value:
+            if not len(match) or match[0].value in (None, ''):
                 continue
             yield key, str(match[0].value)
+
+
+    def album_directory(self, task):
+        paths = [os.fsdecode(p) for p in task.paths]
+        if not paths:
+            paths = [os.fsdecode(item.path) for item in task.items if item.path]
+        if not paths:
+            return os.fsdecode(task.toppath or b'.')
+
+        # In case this is a multi-disc import, find the common parent directory.
+        base = os.path.commonpath(paths)
+        if os.path.isfile(base):
+            base = os.path.dirname(base)
+        return base
 
 
     def import_task_start(self, task, session):
         task_info = self.tasks[task] = {}
 
-        # In case this is a multi-disc import, find the common parent directory.
-        base = os.path.commonpath(task.paths).decode('utf8')
+        base = self.album_directory(task)
 
         glob_pattern = os.path.join(glob.escape(base), self.origin_file)
         origin_glob = sorted(glob.glob(glob_pattern))
@@ -244,7 +265,13 @@ class OriginQuery(BeetsPlugin):
                 'origin': '',
             }})
 
-        for key, value in self.match_fn(origin_path):
+        try:
+            matches = list(self.match_fn(origin_path))
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:
+            task_info['parse_error'] = str(e)
+            return
+
+        for key, value in matches:
             if tag_compare[key]['origin']:
                 continue
 
@@ -266,16 +293,18 @@ class OriginQuery(BeetsPlugin):
             for item in task.items:
                 for tag, entry in tag_compare.items():
                     origin_value = entry['origin']
-                    if tag not in self.extra_tags:
+                    if tag not in self.extra_tags or not origin_value:
                         continue
-                    if tag == 'year' and origin_value:
-                        origin_value = int(origin_value) if origin_value.isdigit() else ''
+                    if tag == 'year':
+                        if not origin_value.isdigit():
+                            continue
+                        origin_value = int(origin_value)
                     item[tag] = origin_value
 
                 # beets weighs media heavily, and will even prioritize a media match over an exact catalognum match.
                 # At the same time, media for uploaded music is often mislabeled (e.g., Enhanced CD and SACD are just
                 # grouped as CD). This does not make a good combination. As a workaround, remove the media from the
                 # item if we also have a catalognum.
-                if item['media'] and item['catalognum']:
+                if item.get('media') and item.get('catalognum'):
                     del item['media']
                     tag_compare['media']['active'] = False
